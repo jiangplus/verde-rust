@@ -35,45 +35,11 @@ pub async fn handle(cmd: ServerCmd) -> Result<()> {
 
     match cmd {
         ServerCmd::Info => {
-            let sp = output::spinner("Fetching server info...");
-            let url = format!("{}/_matrix/client/versions", session.homeserver_url);
-            let http_client = reqwest::Client::new();
-            let resp = http_client
-                .get(&url)
-                .send()
-                .await
-                .context("Failed to fetch server versions")?;
-            sp.finish_and_clear();
-
-            if resp.status().is_success() {
-                let body: serde_json::Value = resp.json().await?;
-                let versions = body
-                    .get("versions")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_else(|| "(none)".to_string());
-
-                output::kv(&[
-                    ("Homeserver", &session.homeserver_url),
-                    ("Supported Versions", &versions),
-                ]);
-
-                if let Some(unstable) =
-                    body.get("unstable_features").and_then(|v| v.as_object())
-                {
-                    println!("\nUnstable features:");
-                    for (key, val) in unstable {
-                        println!("  {}: {}", key, val);
-                    }
-                }
-            } else {
-                return Err(anyhow!("Server returned: {}", resp.status()));
-            }
+            output::kv(&[
+                ("Homeserver", &session.homeserver_url),
+                ("User ID",    &session.user_id),
+                ("Device ID",  &session.device_id),
+            ]);
         }
 
         ServerCmd::Versions { server } => {

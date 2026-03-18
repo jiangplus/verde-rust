@@ -84,6 +84,9 @@ pub async fn handle(cmd: MediaCmd) -> Result<()> {
             };
 
             let rid = RoomId::parse(&room_id).context("Invalid room ID")?;
+            let sp = output::spinner("Syncing...");
+            client.sync_once(matrix_sdk::config::SyncSettings::default()).await.context("Sync failed")?;
+            sp.finish_and_clear();
             let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
             let path = Path::new(&file_path);
             let data = std::fs::read(path)
@@ -128,6 +131,9 @@ pub async fn handle(cmd: MediaCmd) -> Result<()> {
             };
 
             let rid = RoomId::parse(&room_id).context("Invalid room ID")?;
+            let sp = output::spinner("Syncing...");
+            client.sync_once(matrix_sdk::config::SyncSettings::default()).await.context("Sync failed")?;
+            sp.finish_and_clear();
             let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
             let path = Path::new(&file_path);
             let data = std::fs::read(path)

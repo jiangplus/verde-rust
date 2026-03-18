@@ -193,6 +193,9 @@ pub async fn handle(cmd: RoomsCmd) -> Result<()> {
         RoomsCmd::Leave { room_id } => {
             let rid = RoomId::parse(&room_id)
                 .with_context(|| format!("Invalid room ID: {}", room_id))?;
+            let sp = output::spinner("Syncing...");
+            client.sync_once(SyncSettings::default()).await?;
+            sp.finish_and_clear();
             let room = client
                 .get_room(&rid)
                 .ok_or_else(|| anyhow!("Room not found (not joined?)"))?;
@@ -281,6 +284,9 @@ pub async fn handle(cmd: RoomsCmd) -> Result<()> {
                 .with_context(|| format!("Invalid room ID: {}", room_id))?;
             let uid = UserId::parse(&user_id)
                 .with_context(|| format!("Invalid user ID: {}", user_id))?;
+            let sp = output::spinner("Syncing...");
+            client.sync_once(SyncSettings::default()).await?;
+            sp.finish_and_clear();
             let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
             let sp = output::spinner(&format!("Inviting {}...", user_id));
             room.invite_user_by_id(&uid)
@@ -299,6 +305,9 @@ pub async fn handle(cmd: RoomsCmd) -> Result<()> {
                 .with_context(|| format!("Invalid room ID: {}", room_id))?;
             let uid = UserId::parse(&user_id)
                 .with_context(|| format!("Invalid user ID: {}", user_id))?;
+            let sp = output::spinner("Syncing...");
+            client.sync_once(SyncSettings::default()).await?;
+            sp.finish_and_clear();
             let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
             let sp = output::spinner(&format!("Kicking {}...", user_id));
             room.kick_user(&uid, reason.as_deref())
@@ -317,6 +326,9 @@ pub async fn handle(cmd: RoomsCmd) -> Result<()> {
                 .with_context(|| format!("Invalid room ID: {}", room_id))?;
             let uid = UserId::parse(&user_id)
                 .with_context(|| format!("Invalid user ID: {}", user_id))?;
+            let sp = output::spinner("Syncing...");
+            client.sync_once(SyncSettings::default()).await?;
+            sp.finish_and_clear();
             let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
             let sp = output::spinner(&format!("Banning {}...", user_id));
             room.ban_user(&uid, reason.as_deref())
@@ -331,6 +343,9 @@ pub async fn handle(cmd: RoomsCmd) -> Result<()> {
                 .with_context(|| format!("Invalid room ID: {}", room_id))?;
             let uid = UserId::parse(&user_id)
                 .with_context(|| format!("Invalid user ID: {}", user_id))?;
+            let sp = output::spinner("Syncing...");
+            client.sync_once(SyncSettings::default()).await?;
+            sp.finish_and_clear();
             let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
             let sp = output::spinner(&format!("Unbanning {}...", user_id));
             room.unban_user(&uid, None)
@@ -343,6 +358,9 @@ pub async fn handle(cmd: RoomsCmd) -> Result<()> {
         RoomsCmd::SetName { room_id, name } => {
             let rid = RoomId::parse(&room_id)
                 .with_context(|| format!("Invalid room ID: {}", room_id))?;
+            let sp = output::spinner("Syncing...");
+            client.sync_once(SyncSettings::default()).await?;
+            sp.finish_and_clear();
             let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
             let sp = output::spinner("Setting room name...");
             room.set_name(name.clone())
@@ -355,6 +373,9 @@ pub async fn handle(cmd: RoomsCmd) -> Result<()> {
         RoomsCmd::SetTopic { room_id, topic } => {
             let rid = RoomId::parse(&room_id)
                 .with_context(|| format!("Invalid room ID: {}", room_id))?;
+            let sp = output::spinner("Syncing...");
+            client.sync_once(SyncSettings::default()).await?;
+            sp.finish_and_clear();
             let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
             let sp = output::spinner("Setting room topic...");
             room.set_room_topic(&topic)
@@ -477,11 +498,10 @@ pub async fn handle(cmd: RoomsCmd) -> Result<()> {
                 .with_context(|| format!("Invalid room ID: {}", room_id))?;
             let uid = UserId::parse(&user_id)
                 .with_context(|| format!("Invalid user ID: {}", user_id))?;
-            let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
-
-            let sp = output::spinner("Fetching power levels...");
+            let sp = output::spinner("Syncing...");
             client.sync_once(SyncSettings::default()).await?;
             sp.finish_and_clear();
+            let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
 
             let power_levels_event = room
                 .get_state_event_static::<RoomPowerLevelsEventContent>()
@@ -514,18 +534,32 @@ pub async fn handle(cmd: RoomsCmd) -> Result<()> {
         RoomsCmd::Scrollback { room_id, limit } => {
             let rid = RoomId::parse(&room_id)
                 .with_context(|| format!("Invalid room ID: {}", room_id))?;
+            let sp = output::spinner("Syncing...");
+            let sync_resp = client.sync_once(SyncSettings::default()).await
+                .context("Sync failed")?;
+            sp.finish_and_clear();
             let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
 
             let sp = output::spinner("Fetching message history...");
-            client.sync_once(SyncSettings::default()).await?;
 
             use matrix_sdk::{
                 room::MessagesOptions,
                 ruma::{api::Direction, UInt},
             };
 
+            // Use the prev_batch token from the sync so we paginate correctly
+            // backwards from the start of the current sync window.
+            let prev_batch = sync_resp
+                .rooms
+                .join
+                .get(&rid)
+                .and_then(|r| r.timeline.prev_batch.clone());
+
             let mut opts = MessagesOptions::backward();
             opts.limit = UInt::try_from(limit as u64).unwrap_or(UInt::MAX);
+            if let Some(token) = prev_batch {
+                opts.from = Some(token);
+            }
 
             let resp = room.messages(opts).await.context("Failed to fetch messages")?;
             sp.finish_and_clear();

@@ -12,10 +12,11 @@ use matrix_sdk::{
                 EmoteMessageEventContent, MessageType, RoomMessageEventContent,
                 ReplacementMetadata,
             },
-            AnyMessageLikeEvent, AnyTimelineEvent,
+            AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, AnyTimelineEvent,
         },
         EventId, OwnedEventId, RoomId, UInt,
     },
+    sync::SyncResponse,
 };
 
 use crate::{output, session::load_session};
@@ -119,6 +120,19 @@ pub enum MessagesCmd {
 pub async fn handle(cmd: MessagesCmd) -> Result<()> {
     let session = load_session()?;
     let client = crate::get_client(&session).await?;
+
+    // Sync once so the client knows about the user's rooms before any get_room() call.
+    // Capture the response so Timeline can use the freshly-synced events directly.
+    // (listen does its own long-running sync; skip it here)
+    let sync_resp: Option<SyncResponse> = if !matches!(cmd, MessagesCmd::Listen { .. }) {
+        let sp = output::spinner("Syncing...");
+        let resp = client.sync_once(SyncSettings::default()).await
+            .context("Sync failed")?;
+        sp.finish_and_clear();
+        Some(resp)
+    } else {
+        None
+    };
 
     match cmd {
         MessagesCmd::Send { room_id, text } => {
@@ -279,76 +293,71 @@ pub async fn handle(cmd: MessagesCmd) -> Result<()> {
             all,
         } => {
             let rid = RoomId::parse(&room_id).context("Invalid room ID")?;
-            let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
+            let _ = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
 
-            let sp = output::spinner("Fetching timeline...");
-            client.sync_once(SyncSettings::default()).await?;
+            // Use events delivered in the latest sync batch — these are the
+            // most-recent messages, which is what users expect from `timeline`.
+            let sync_events: Vec<_> = sync_resp
+                .as_ref()
+                .and_then(|sr| sr.rooms.join.get(&rid))
+                .map(|r| {
+                    r.timeline
+                        .events
+                        .iter()
+                        .rev()
+                        .take(limit as usize)
+                        .rev()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
 
-            let mut opts = MessagesOptions::backward();
-            opts.limit = UInt::try_from(limit as u64).unwrap_or(UInt::MAX);
-
-            let resp = room.messages(opts).await.context("Failed to fetch timeline")?;
-            sp.finish_and_clear();
-
-            for timeline_event in resp.chunk.iter().rev() {
-                if let Ok(ev) = timeline_event
-                    .raw()
-                    .deserialize_as::<AnyTimelineEvent>()
-                {
-                    if let AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomMessage(msg)) = ev {
-                        if let Some(original) = msg.as_original() {
-                            let sender = msg.sender().to_string();
-                            let ts = original.origin_server_ts.get();
-                            let dt = chrono::DateTime::from_timestamp_millis(i64::from(ts))
-                                .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-                                .unwrap_or_else(|| ts.to_string());
-                            let event_id_str = msg.event_id().to_string();
-                            match &original.content.msgtype {
-                                MessageType::Text(t) => {
-                                    if all {
-                                        println!(
-                                            "[{}] {} <{}> {}",
-                                            dt, event_id_str, sender, t.body
-                                        );
-                                    } else {
-                                        println!("[{}] <{}> {}", dt, sender, t.body);
+            if sync_events.is_empty() {
+                output::info("No messages in the latest sync for this room.");
+            } else {
+                for sync_event in &sync_events {
+                    if let Ok(ev) = sync_event.raw().deserialize() {
+                        if let AnySyncTimelineEvent::MessageLike(
+                            AnySyncMessageLikeEvent::RoomMessage(msg),
+                        ) = ev
+                        {
+                            if let Some(original) = msg.as_original() {
+                                let sender = msg.sender().to_string();
+                                let ts = original.origin_server_ts.get();
+                                let dt = chrono::DateTime::from_timestamp_millis(i64::from(ts))
+                                    .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+                                    .unwrap_or_else(|| ts.to_string());
+                                let event_id_str = msg.event_id().to_string();
+                                match &original.content.msgtype {
+                                    MessageType::Text(t) => {
+                                        if all {
+                                            println!("[{}] {} <{}> {}", dt, event_id_str, sender, t.body);
+                                        } else {
+                                            println!("[{}] <{}> {}", dt, sender, t.body);
+                                        }
                                     }
-                                }
-                                MessageType::Notice(n) => {
-                                    if all {
-                                        println!(
-                                            "[{}] {} [{}] {}",
-                                            dt, event_id_str, sender, n.body
-                                        );
-                                    } else {
-                                        println!("[{}] [{}] {}", dt, sender, n.body);
+                                    MessageType::Notice(n) => {
+                                        if all {
+                                            println!("[{}] {} [{}] {}", dt, event_id_str, sender, n.body);
+                                        } else {
+                                            println!("[{}] [{}] {}", dt, sender, n.body);
+                                        }
                                     }
-                                }
-                                MessageType::Emote(e) => {
-                                    println!("[{}] * {} {}", dt, sender, e.body);
-                                }
-                                MessageType::Image(i) => {
-                                    println!("[{}] <{}> [image: {}]", dt, sender, i.body);
-                                }
-                                MessageType::File(f) => {
-                                    println!("[{}] <{}> [file: {}]", dt, sender, f.body);
-                                }
-                                _ => {
-                                    if all {
-                                        println!(
-                                            "[{}] {} <{}> [{}]",
-                                            dt,
-                                            event_id_str,
-                                            sender,
-                                            original.content.msgtype()
-                                        );
-                                    } else {
-                                        println!(
-                                            "[{}] <{}> [{}]",
-                                            dt,
-                                            sender,
-                                            original.content.msgtype()
-                                        );
+                                    MessageType::Emote(e) => {
+                                        println!("[{}] * {} {}", dt, sender, e.body);
+                                    }
+                                    MessageType::Image(i) => {
+                                        println!("[{}] <{}> [image: {}]", dt, sender, i.body);
+                                    }
+                                    MessageType::File(f) => {
+                                        println!("[{}] <{}> [file: {}]", dt, sender, f.body);
+                                    }
+                                    _ => {
+                                        if all {
+                                            println!("[{}] {} <{}> [{}]", dt, event_id_str, sender, original.content.msgtype());
+                                        } else {
+                                            println!("[{}] <{}> [{}]", dt, sender, original.content.msgtype());
+                                        }
                                     }
                                 }
                             }
@@ -360,10 +369,6 @@ pub async fn handle(cmd: MessagesCmd) -> Result<()> {
 
         MessagesCmd::Read { room_id } => {
             let rid = RoomId::parse(&room_id).context("Invalid room ID")?;
-            let sp = output::spinner("Syncing...");
-            client.sync_once(SyncSettings::default()).await?;
-            sp.finish_and_clear();
-
             let room = client.get_room(&rid).ok_or_else(|| anyhow!("Room not found"))?;
 
             let mut opts = MessagesOptions::backward();
